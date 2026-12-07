@@ -3,6 +3,49 @@
 All notable changes to Pi Hub are documented here. Every release ships a
 changelog entry AND matching GitHub release notes.
 
+## [8.3.3] - 2026-12-07
+
+Security and reliability fixes from a full review of the core.
+
+### Security
+
+- **Viewers could read plugin settings.** A doubled slash in the path
+  (`/api//config/plugins/<name>/config`) skipped the admin check. Secret fields
+  were masked, other values were not. Repeated slashes are now collapsed before
+  the check.
+- **Parallel logins got past the lockout.** An attempt is now counted before the
+  password check.
+- **Wrong guesses no longer lock the owner out.** The lockout counts per username
+  and IP address. A second limit per account (50 attempts) stops guessing from
+  many addresses; addresses that already logged in are exempt from it.
+- **Changing your own password needs the current one.** API clients send it as
+  `current_password`. An admin resetting another user's password does not need it.
+- **SSH refuses a changed host key.** New hosts are still accepted. After
+  reinstalling a machine, run `ssh-keygen -R <ip>` on the hub.
+- **A plugin could inherit another source's approvals** after a rescan had found
+  a newer release of the installed plugin.
+- A `users.json` with valid JSON of the wrong shape counts as corrupt and no
+  longer opens the first-admin setup.
+- Requests with a chunked body on GET or DELETE close the connection instead of
+  leaving the body on it.
+
+### Fixed
+
+- **Saving Settings deleted Proxmox fields the form does not show**
+  (`cert_fingerprint`, `ssh_user`, `api_url`) and emptied the scan sources.
+- **Wrong service status.** A service that answers with a 5xx error is offline,
+  and a service that stops responding no longer keeps its old status.
+- **Removing a plugin source left its plugin running** when a newer release had
+  been found since the install.
+- A plugin scan that ran while the source list was loaded could lose its result.
+- `PROXMOX_TOKEN` and the legacy token in `secrets.json` work again for the
+  default instance.
+- `ssh_shutdown_cmd` is used for Linux hosts too.
+- Deleting a host no longer removes container permissions of a Proxmox instance
+  with the same id.
+- A request that crashes a handler gets a 500 answer instead of a closed
+  connection.
+
 ## [8.3.2] - 2026-11-14
 
 Open dashboard tabs follow a core update.

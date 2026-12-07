@@ -229,18 +229,16 @@ def cmd_userdel(args):
 
 
 def cmd_passwd(args):
-    target = args[0] if args else ""
-    pw = getpass("New password: ")
-    path = f"/api/auth/users/{quote(target)}/password" if target else ""
-    if not target:
-        # self-service: need own username from /api/auth/me
-        me = _get("/api/auth/me")
-        if _fail(me) or "username" not in me:
-            _print(me)
-            return
-        target = me["username"]
-        path = f"/api/auth/users/{quote(target)}/password"
-    _print(_post(path, {"password": pw}))
+    me = _get("/api/auth/me")
+    if _fail(me) or "username" not in me:
+        _print(me)
+        return
+    target = args[0] if args else me["username"]
+    body = {}
+    if target == me["username"]:
+        body["current_password"] = getpass("Current password: ")
+    body["password"] = getpass("New password: ")
+    _print(_post(f"/api/auth/users/{quote(target)}/password", body))
 
 
 def main():

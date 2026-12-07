@@ -24,7 +24,7 @@ SSH_CONNECT_TIMEOUT_S = 5
 SSH_CMD_TIMEOUT_S = 15
 SSH_OPTS = [
     "-o", f"ConnectTimeout={SSH_CONNECT_TIMEOUT_S}",
-    "-o", "StrictHostKeyChecking=no",
+    "-o", "StrictHostKeyChecking=accept-new",   # a CHANGED host key is refused
     "-o", "BatchMode=yes",
 ]
 
@@ -184,8 +184,8 @@ def ssh_action(host_id: str, action: str) -> Dict[str, Any]:
     S4: strict allowlist — only ``shutdown``, ``poweroff``, and ``reboot``
     are permitted.  Windows hosts are shut down via ``powershell -Command
     "Stop-Computer -Force"``.  Caller-supplied strings are NEVER interpolated
-    into the remote command — the command is always looked up from the
-    hard-coded map.
+    into the remote command — the command is looked up from the hard-coded
+    map, or is the host's own ``ssh_shutdown_cmd`` from config.json.
     """
     action_lower = (action or "").lower()
     remote_cmd = _SSH_ACTION_CMDS.get(action_lower)
@@ -196,9 +196,10 @@ def ssh_action(host_id: str, action: str) -> Dict[str, Any]:
     if not host:
         return {"success": False, "error": f"Unknown host: {host_id}"}
 
-    # Windows shutdown: PowerShell Stop-Computer (more reliable over SSH)
-    if host.get("type") == "windows" and action_lower in ("shutdown", "poweroff"):
-        remote_cmd = host.get("ssh_shutdown_cmd", WINDOWS_SHUTDOWN_CMD)
+    if action_lower in ("shutdown", "poweroff"):
+        # Windows: PowerShell Stop-Computer (more reliable over SSH)
+        remote_cmd = host.get("ssh_shutdown_cmd") or (
+            WINDOWS_SHUTDOWN_CMD if host.get("type") == "windows" else remote_cmd)
 
     if ssh_cmd(host, remote_cmd):
         return {"success": True, "message": f"{action} sent to {host_id}"}

@@ -229,6 +229,14 @@ def add_source(url: str) -> Tuple[Dict[str, Any] | None, str | None]:
     return source, None
 
 
+def _installed_version(pl: Dict[str, Any]) -> str:
+    """Version of this cached plugin that is installed from its source, or ''.
+
+    ``installed`` only says that the LISTED version is installed; after a scan
+    found a newer release, ``installed_version`` still names the old one."""
+    return str(pl.get("installed_version") or (pl.get("version") if pl.get("installed") else "") or "")
+
+
 def remove_source(source_id: str) -> Tuple[bool, str]:
     """Remove a source and uninstall every plugin that came from it."""
     src = _find_source(source_id)
@@ -237,7 +245,7 @@ def remove_source(source_id: str) -> Tuple[bool, str]:
     # Uninstall plugins whose provenance points here (files stay only if
     # they were also installed from elsewhere — not possible today).
     for pl in list(src.get("plugins", [])):
-        if pl.get("installed"):
+        if _installed_version(pl):
             uninstall(str(pl.get("name", "")))
     # Re-read AFTER uninstall — uninstall() reloads + rewrites the cache,
     # so a stale list reference would silently resurrect the source.
@@ -473,15 +481,16 @@ def scan_source(source_id: str, force: bool = False) -> Tuple[List[Dict[str, Any
     # release appeared since the last scan, it is NOT yet installed even
     # if an older release of the same plugin is on disk; the UI must
     # show it as "available" with an Install button.
+    src = _find_source(source_id)         # the cache may have been reloaded meanwhile
+    if not src:
+        return [], f"unknown source: {source_id}"
     prev_plugins: Dict[str, Dict[str, Any]] = {}
     for p in src.get("plugins", []):
         n = p.get("name", "")
         if n not in prev_plugins:
             prev_plugins[n] = p
         else:
-            old_installed = prev_plugins[n].get("installed") is True
-            new_installed = p.get("installed") is True
-            if not old_installed and new_installed:
+            if not _installed_version(prev_plugins[n]) and _installed_version(p):
                 prev_plugins[n] = p
     for manifest in found:
         old = prev_plugins.get(manifest.get("name"))
@@ -490,6 +499,11 @@ def scan_source(source_id: str, force: bool = False) -> Tuple[List[Dict[str, Any
                 manifest["installed"] = old["installed"]
             if old.get("enabled") is not None:
                 manifest["enabled"] = old["enabled"]
+        if old and _installed_version(old):
+            manifest["installed_version"] = _installed_version(old)
+    # An installed plugin whose release is gone stays listed, or removing the
+    # source would leave it running.
+    found += [p for n, p in prev_plugins.items() if n not in latest and _installed_version(p)]
 
     src["plugins"] = found
     src["last_scanned"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
@@ -731,7 +745,7 @@ def _install_locked(source_id: str, name: str, version: str) -> Tuple[bool, str]
     # install, or one that replaces a same-named plugin from ANOTHER source,
     # starts without inherited grants.
     inherits = os.path.isdir(target_dir) and not any(
-        s.get("id") != source_id and any(p.get("name") == name and p.get("installed")
+        s.get("id") != source_id and any(p.get("name") == name and _installed_version(p)
                                          for p in s.get("plugins", []))
         for s in _load_sources()["sources"])
     staging = os.path.join(PLUGINS_ROOT, f".staging-{name}")
@@ -873,7 +887,13 @@ def _install_locked(source_id: str, name: str, version: str) -> Tuple[bool, str]
                       if p.get("name") == name and p.get("version") == version), None)
     if entry is None:
         return False, "cached entry vanished during install"
+    for s in _cache["sources"]:       # no reload: `entry` must stay part of the cache
+        for p in s.get("plugins", []):
+            if p.get("name") == name:
+                p["installed"] = p["enabled"] = False
+                p.pop("installed_version", None)
     entry["installed"] = True
+    entry["installed_version"] = version
     entry["enabled"] = False          # deny-by-default: install ≠ enable
     _save_sources()
     if not inherits:
@@ -928,6 +948,7 @@ def _uninstall_locked(name: str) -> Tuple[bool, str]:
             if pl.get("name") == name:
                 pl["installed"] = False
                 pl["enabled"] = False
+                pl.pop("installed_version", None)
     _save_sources()
     try:                                   # a later plugin of the same name must not inherit the grants
         from pi_hub.plugins import get_manager

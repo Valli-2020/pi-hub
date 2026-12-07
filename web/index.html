@@ -1304,11 +1304,16 @@ $('#users-body').addEventListener('click', e => {
   }
   if (pw) {
     const name = pw.dataset.pw;
-    const np = prompt('New password for ' + name + ' (min 8 chars):');
-    if (np === null) return;
+    const body = {};
+    if (window.USER && window.USER.username === name){      // own account: the server asks for the old one
+      body.current_password = prompt('Your current password:');
+      if (body.current_password === null) return;
+    }
+    body.password = prompt('New password for ' + name + ' (min 8 chars):');
+    if (body.password === null) return;
     apiFetch('/api/auth/users/' + encodeURIComponent(name) + '/password', {
       method:'POST', headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({ password: np })
+      body: JSON.stringify(body)
     }).then(r => r.json()).then(d => toast(d.success ? 'Password updated' : (d.error || 'Failed'), d.success ? 'ok' : 'err'));
   }
 });
@@ -4168,7 +4173,7 @@ $('#set-save').addEventListener('click', async () => {
       body: JSON.stringify({ instances, tokens }) }).then(r => r.json());
     if (!r1.success) { status.textContent = ''; toast(r1.error || 'Failed to save Proxmox settings', 'err'); return; }
     const srcs = scanSourceRows.map(s => s.type === 'dockge-ssh'
-      ? { type:s.type, name:s.name, host_id:s.host_id } : { type:s.type });
+      ? { type:s.type, name:s.name, host_id:s.host_id } : { type:s.type, name:s.name });
     const r2 = await apiFetch('/api/config/meta', { method:'POST', headers:{'Content-Type':'application/json'},
       body: JSON.stringify({
         title: $('#set-title').value.trim(),

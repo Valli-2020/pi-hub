@@ -62,7 +62,7 @@ def _check_services() -> Dict[str, str]:
     Results cached 8 s so the 10 s poll issues one probe set.
     Returns ``{service_name: "online"|"offline"|"unknown"}``.
     """
-    import time as _time, urllib.request as _urllib
+    import time as _time, urllib.error as _urlerror, urllib.request as _urllib
 
     services = config.get_config().get("services", [])
     if not services:
@@ -82,9 +82,12 @@ def _check_services() -> Dict[str, str]:
             probe_url = url.rstrip("/") + "/" + health_path.lstrip("/")
             try:
                 req = _urllib.Request(probe_url, method="GET")
-                with _urllib.urlopen(req, timeout=3) as resp:
-                    if 200 <= resp.status < 400 or resp.status in (401, 403):
-                        return (name, "online")
+                with _urllib.urlopen(req, timeout=3):
+                    return (name, "online")
+            except _urlerror.HTTPError as e:
+                # An answer is an answer (login page, 404), but a 5xx is the
+                # service or its proxy saying that it does not work.
+                return (name, "offline" if e.code >= 500 else "online")
             except Exception:
                 pass
 
@@ -94,8 +97,11 @@ def _check_services() -> Dict[str, str]:
             return (name, "online" if net.tcp_ping(host, port) else "offline")
         return (name, "unknown")
 
-    results = net.parallel_map(_probe, services, timeout=4.0)
-    out = {name: status for r in (results or []) if r for name, status in [r]}
+    # 3 s HTTP + 1.5 s DNS + 1.5 s TCP.  A probe that still does not finish
+    # counts as offline: a missing entry would leave the old state on the page.
+    results = net.parallel_map(_probe, services, timeout=6.5)
+    out = {svc.get("name", ""): (r[1] if r else "offline")
+           for svc, r in zip(services, results)}
     _check_services._cache = out
     _check_services._cache_time = now
     return out
@@ -459,7 +465,9 @@ def _handle_delete_host(host_id: str) -> Response:
         if not config.save_config(cfg):
             return {"error": "could not write config.json"}, 500
     auth.strip_caps_target(host_id)
-    auth.strip_caps_prefix(host_id + ":")
+    for ep in (cfg.get("dockge") or {}).get("endpoints") or []:
+        if isinstance(ep, dict) and ep.get("id") and ep.get("host_id") == host_id:
+            auth.strip_caps_prefix("stacks", f"{ep['id']}:")
     return {"success": True, "message": f"Host '{host_id}' deleted"}, 200
 
 
@@ -606,6 +614,12 @@ def _handle_apply_scan(body: Dict[str, Any]) -> Response:
 # ═══════════════════════════════════════════════════════════════════════════════
 # Route dispatch
 # ═══════════════════════════════════════════════════════════════════════════════
+
+
+def _text(body: Any, key: str) -> str:
+    """The string *key* of a JSON body, '' when missing or not a string."""
+    v = body.get(key) if isinstance(body, dict) else None
+    return v if isinstance(v, str) else ""
 
 
 def _require_cap(session: dict | None, action: str, target: str) -> Response | None:
@@ -833,13 +847,11 @@ def handle_post(path: str, params: Params, body: Dict[str, Any],
             return {"error": "Forbidden"}, 403
         if auth.users_state() not in ("missing", "empty"):
             return {"error": "Forbidden"}, 403
-        username = (body.get("username") if isinstance(body, dict) else "") or ""
-        password = (body.get("password") if isinstance(body, dict) else "") or ""
-        if not auth.check_rate_limit(username, ip):
+        username, password = _text(body, "username"), _text(body, "password")
+        if not auth.take_login_attempt(username, ip):
             return {"error": "Too many attempts, try again later"}, 429
         res = auth.bootstrap_admin(username, password)
         if not res["ok"]:
-            auth.record_failure(username, ip)
             return {"error": res["error"]}, 400
         auth.record_success(username, ip)
         token = auth.issue_session(
@@ -851,14 +863,12 @@ def handle_post(path: str, params: Params, body: Dict[str, Any],
 
     # ── POST /api/auth/login  (public) ────────────────────────────────────
     if path == "/api/auth/login":
-        username = (body.get("username") if isinstance(body, dict) else "") or ""
-        password = (body.get("password") if isinstance(body, dict) else "") or ""
+        username, password = _text(body, "username"), _text(body, "password")
         username = username.strip()
-        if not auth.check_rate_limit(username, ip):
+        if not auth.take_login_attempt(username, ip):
             return {"error": "Too many attempts, try again later"}, 429
         user = auth.authenticate(username, password)
         if not user:
-            auth.record_failure(username, ip)
             return {"error": "Invalid credentials"}, 401
         auth.record_success(username, ip)
         token = auth.issue_session(
@@ -879,9 +889,9 @@ def handle_post(path: str, params: Params, body: Dict[str, Any],
     # ── POST /api/auth/users  (admin — create user) ───────────────────────
     if path == "/api/auth/users":
         res = auth.add_user(
-            (body.get("username", "") if isinstance(body, dict) else "") or "",
-            (body.get("password", "") if isinstance(body, dict) else "") or "",
-            (body.get("role", "viewer") if isinstance(body, dict) else "viewer") or "viewer",
+            _text(body, "username"),
+            _text(body, "password"),
+            _text(body, "role") or "viewer",
             (body.get("caps") if isinstance(body, dict) else None),
         )
         if res["ok"]:
@@ -914,9 +924,17 @@ def handle_post(path: str, params: Params, body: Dict[str, Any],
         target = parts[3]
         if (not session) or (session.get("role") != "admin" and session.get("user") != target):
             return {"error": "Forbidden"}, 403
+        if session.get("user") == target:
+            # A stolen session must not be enough to take the account over.
+            # 403, not 401: the page treats 401 as "logged out".
+            if not auth.take_login_attempt(target, ip):
+                return {"error": "Too many attempts, try again later"}, 429
+            if not auth.authenticate(target, _text(body, "current_password")):
+                return {"error": "Current password is wrong"}, 403
+            auth.record_success(target, ip)
         res = auth.change_password(
             target,
-            (body.get("password", "") if isinstance(body, dict) else "") or "",
+            _text(body, "password"),
             session.get("user", ""),
             keep_token=token,      # keep the caller signed in, drop the rest
         )
@@ -939,7 +957,7 @@ def handle_post(path: str, params: Params, body: Dict[str, Any],
         instances = body.get("instances")
         if not isinstance(instances, list):
             return {"error": "instances must be a list"}, 400
-        clean: List[Dict[str, Any]] = []
+        clean: List[Dict[str, Any]] = []      # only the submitted fields
         seen: set = set()
         for inst in instances:
             if not isinstance(inst, dict):
@@ -957,21 +975,27 @@ def handle_post(path: str, params: Params, body: Dict[str, Any],
                                      "node": str(inst.get("node", "")).strip() or iid}
             if "enabled" in inst:
                 entry["enabled"] = bool(inst["enabled"])
-            ssh_user = str(inst.get("ssh_user", "")).strip()
-            if ssh_user:
-                entry["ssh_user"] = ssh_user
+            if "ssh_user" in inst:
+                entry["ssh_user"] = str(inst["ssh_user"] or "").strip()
             clean.append(entry)
         old_ids = {str(p.get("id", "")) for p in config.proxmox_instances()}
         with _config_edit_lock:
             cfg = _edit_config()
-            cfg["proxmox"] = clean
+            # Merge into the stored instance: the Settings form does not know
+            # every field (cert_fingerprint, api_url, ssh_user, legacy token).
+            stored = {str(p.get("id", "")): p for p in cfg.get("proxmox", [])
+                      if isinstance(p, dict)}
+            cfg["proxmox"] = [{**stored.get(e["id"], {}), **e} for e in clean]
+            for e in cfg["proxmox"]:
+                if not e.get("ssh_user"):
+                    e.pop("ssh_user", None)       # blank = default user
             if not config.save_config(cfg):
                 return {"error": "could not write config.json"}, 500
         # v7 #4: instances that disappeared must not leave their container
         # caps behind (re-used id would resurrect old grants).
         gone = old_ids - {i["id"] for i in clean}
         for g in gone:
-            auth.strip_caps_prefix(g + ":")
+            auth.strip_caps_prefix("containers", g + ":")
         # Tokens → secrets.json, write-only (blank = keep existing);
         # orphaned tokens of removed instances are pruned (v7 #8).
         write_tokens: Dict[str, str] = {}
@@ -1026,9 +1050,9 @@ def handle_post(path: str, params: Params, body: Dict[str, Any],
                                 if not host_id or not config.find_host_by_id(host_id):
                                     continue        # registry check — never accept unknown hosts
                                 entry["host_id"] = host_id
-                                name = str(src.get("name", "")).strip()
-                                if name:
-                                    entry["name"] = name
+                            name = str(src.get("name", "")).strip()
+                            if name:
+                                entry["name"] = name
                             srcs.append(entry)
                     s["sources"] = srcs
                 cfg["scan"] = s

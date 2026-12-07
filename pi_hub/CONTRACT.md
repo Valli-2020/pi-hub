@@ -39,7 +39,7 @@ Breaking changes require both files to be updated simultaneously.
 | `POST` | `/api/auth/logout` | — | any authenticated |
 | `POST` | `/api/auth/bootstrap` | `{username, password}` | public — **only while users.json is missing/empty**; creates the FIRST admin (role forced, rate-limited). Corrupt store → 503 fail-closed |
 | `POST` | `/api/auth/users` | `{username, password, role, caps?}` | admin |
-| `POST` | `/api/auth/users/<name>/password` | `{password}` | admin or self |
+| `POST` | `/api/auth/users/<name>/password` | `{password, current_password?}` | admin or self; `current_password` is required for your own account |
 | `POST` | `/api/auth/users/<name>/caps` | `{caps: {action: [targets]}}` | admin → `{success, dropped: [...]}` |
 | `DELETE` | `/api/auth/users/<name>` | — | admin |
 

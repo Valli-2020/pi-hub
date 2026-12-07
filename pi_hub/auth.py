@@ -9,7 +9,7 @@ Security invariants:
 - login timing does not reveal whether a username exists (dummy hash)
 - sessions are 256-bit random tokens, in-memory, expiring, thread-safe
   (persisted to sessions.json, reloaded at import; restarts keep sessions)
-- per-IP login rate limiting (5 fails -> 300s lockout)
+- login rate limiting per username + IP (5 fails -> 300s lockout)
 - deny-by-default permission classification
 """
 
@@ -83,6 +83,14 @@ def verify_password(password: str, stored: str) -> bool:
 _users_lock = threading.Lock()
 
 
+def _check_store(data) -> dict:
+    """Return *data* if it has the users.json shape, else raise ValueError:
+    valid JSON of the wrong shape is a corrupt store, not an empty one."""
+    if not isinstance(data, dict) or not isinstance(data.get("users", {}), dict):
+        raise ValueError("users.json has an unexpected structure")
+    return data
+
+
 def load_users() -> dict:
     """Return {username: {role, hash, created, updated}} (empty on error).
 
@@ -91,8 +99,7 @@ def load_users() -> dict:
     """
     try:
         with open(USERS_PATH) as f:
-            data = json.load(f)
-        return data.get("users", {}) if isinstance(data, dict) else {}
+            return _check_store(json.load(f)).get("users", {})
     except (OSError, ValueError):
         return {}
 
@@ -105,9 +112,7 @@ def users_state() -> str:
     """
     try:
         with open(USERS_PATH) as f:
-            data = json.load(f)
-        users = data.get("users", {}) if isinstance(data, dict) else {}
-        return "empty" if not users else "ok"
+            return "ok" if _check_store(json.load(f)).get("users") else "empty"
     except FileNotFoundError:
         return "missing"
     except (OSError, ValueError):
@@ -142,9 +147,7 @@ def _read_store() -> tuple[dict, dict]:
     """Return (users, meta) from users.json; ({}, {}) on any error."""
     try:
         with open(USERS_PATH) as f:
-            data = json.load(f)
-        if not isinstance(data, dict):
-            return {}, {}
+            data = _check_store(json.load(f))
         return data.get("users", {}), {k: v for k, v in data.items() if k != "users"}
     except (OSError, ValueError):
         return {}, {}
@@ -361,28 +364,27 @@ def strip_caps_target(target: str) -> list:
     return affected
 
 
-def strip_caps_prefix(prefix: str) -> list:
-    """Remove every cap target starting with *prefix* (e.g. 'keller:').
+def strip_caps_prefix(action: str, prefix: str) -> list:
+    """Remove every *action* cap target starting with *prefix* (e.g.
+    ``"containers", "pve1:"``).
 
-    Used when a Proxmox instance is deleted — instance-qualified container
-    caps must not survive the instance (v7 #3/#15).
+    Used when a Proxmox instance or the host of a Dockge endpoint is deleted:
+    its caps must not survive it (v7 #3/#15).  Limited to one action because
+    an instance and an endpoint may share an id.
     """
     affected: list = []
     with _users_lock:
         users = load_users()
         for name, rec in users.items():
             caps = rec.get("caps") or {}
-            changed = False
-            for action, targets in list(caps.items()):
-                if not isinstance(targets, list):
-                    continue
-                kept = [t for t in targets if not (isinstance(t, str) and t.startswith(prefix))]
-                if len(kept) != len(targets):
-                    caps[action] = kept
-                    changed = True
-                    if not kept:
-                        caps.pop(action)
-            if changed:
+            targets = caps.get(action)
+            if not isinstance(targets, list):
+                continue
+            kept = [t for t in targets if not (isinstance(t, str) and t.startswith(prefix))]
+            if len(kept) != len(targets):
+                caps[action] = kept
+                if not kept:
+                    caps.pop(action)
                 rec["caps"] = caps or None
                 if not caps:
                     rec.pop("caps", None)
@@ -562,59 +564,59 @@ def sweep_sessions() -> None:
             del _attempts[k]
 
 
-# ── Rate limiting (per-username) ─────────────────────────────────────────────
+# ── Rate limiting (per username AND client IP) ───────────────────────────────
 
-# B3 (review 2026-08-18): the failure counter is keyed by USERNAME, not by
-# IP.  Per-IP counting let any valid account reset the lockout of a target
-# account (login as yourself → counter cleared → keep guessing "admin").
-# Entries still expire after LOCKOUT_SECONDS so a stale counter can't lock
-# a username out forever.
-_attempts: dict = {}          # username.lower() -> {"fails", "locked_until", "last_fail", "ip"}
+# The username is part of the key so that a login with another account cannot
+# reset the counter of a target account (B3, review 2026-08-18).  The IP is
+# part of it so that a stranger's wrong guesses do not lock the owner out.
+# shortcut: clients behind one reverse proxy share an IP, so they share the
+# lockout; read a trusted forwarded header if the hub gets its own proxy.
+#
+# A second counter per account, (username, "*"), limits guessing from many IPs.
+# IPs that already logged in to the account are exempt from it, so it cannot
+# lock the owner out of their usual devices.
+_attempts: dict = {}          # (username.lower(), ip) -> {"fails", "locked_until", "last_fail"}
+_known_ips: set = set()       # (username.lower(), ip) with a successful login since start
 _rate_lock = threading.Lock()
 MAX_FAILS = 5
+ACCOUNT_MAX_FAILS = 50
 LOCKOUT_SECONDS = 300
 
 
-def check_rate_limit(username: str, ip: str = "") -> bool:
-    """True if *username* may attempt a login (per-account lockout)."""
-    key = (username or "").strip().lower()
-    if not key:
+def take_login_attempt(username: str, ip: str = "") -> bool:
+    """Count one login attempt; False when *username* is locked out for *ip*.
+
+    The attempt is charged BEFORE the slow password check, so parallel
+    requests cannot all pass while the counter is still at zero.  A
+    successful login clears it again (:func:`record_success`)."""
+    name = (username or "").strip().lower()
+    if not name:
         return True
+    now = time.time()
     with _rate_lock:
-        a = _attempts.get(key)
-        if not a:
-            return True
-        now = time.time()
-        if a["locked_until"] > now:
+        limits = {(name, ip): MAX_FAILS}
+        if (name, ip) not in _known_ips:
+            limits[(name, "*")] = ACCOUNT_MAX_FAILS
+        if any(k in _attempts and _attempts[k]["locked_until"] > now for k in limits):
             return False
-        if now - a.get("last_fail", 0) > LOCKOUT_SECONDS:
-            del _attempts[key]           # forget stale entries
+        for key, limit in limits.items():
+            a = _attempts.get(key)
+            if not a or now - a["last_fail"] > LOCKOUT_SECONDS:
+                a = _attempts[key] = {"fails": 0, "locked_until": 0.0}
+            a["fails"] += 1
+            a["last_fail"] = now
+            if a["fails"] >= limit:
+                a["locked_until"] = now + LOCKOUT_SECONDS
+                a["fails"] = 0
         return True
-
-
-def record_failure(username: str, ip: str = "") -> None:
-    key = (username or "").strip().lower()
-    if not key:
-        return
-    with _rate_lock:
-        a = _attempts.setdefault(key, {"fails": 0, "locked_until": 0.0,
-                                       "last_fail": 0.0, "ip": ip})
-        a["fails"] += 1
-        a["last_fail"] = time.time()
-        a["ip"] = ip
-        if a["fails"] >= MAX_FAILS:
-            a["locked_until"] = time.time() + LOCKOUT_SECONDS
-            a["fails"] = 0
 
 
 def record_success(username: str, ip: str = "") -> None:
-    """Clear ONLY the successful username's counter — other accounts keep
-    their lockout state (B3)."""
-    key = (username or "").strip().lower()
-    if not key:
-        return
+    """Clear the counter of this username + IP only (B3)."""
+    key = ((username or "").strip().lower(), ip)
     with _rate_lock:
         _attempts.pop(key, None)
+        _known_ips.add(key)
 
 
 # ── Permission matrix (deny-by-default) ──────────────────────────────────────

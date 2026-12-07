@@ -252,6 +252,11 @@ def proxmox_api_url(instance_id: str = "") -> str:
     return inst.get("api_url", "") or (f"https://{host}:8006/api2/json" if host else "")
 
 
+def _is_default_instance(instance_id: str) -> bool:
+    """True for '' and for the id of the first instance."""
+    return not instance_id or instance_id == str(proxmox_default_instance().get("id", ""))
+
+
 def proxmox_token(instance_id: str = "") -> str:
     """Resolve the Proxmox API token for *instance_id* (S2 — secure resolution).
 
@@ -267,7 +272,7 @@ def proxmox_token(instance_id: str = "") -> str:
     inst_id = str(inst.get("id", ""))
 
     # 1. Environment variable (default instance only)
-    if not instance_id:
+    if _is_default_instance(instance_id):
         token = os.environ.get("PROXMOX_TOKEN", "")
         if token:
             return token
@@ -287,7 +292,7 @@ def proxmox_token(instance_id: str = "") -> str:
         if token:
             return token
         legacy = secrets.get("proxmox", {}).get("token", "")
-        if legacy and not instance_id:
+        if legacy and _is_default_instance(instance_id):
             warnings.warn(
                 "secrets.json 'proxmox.token' is deprecated — use "
                 "'proxmox_tokens' keyed by instance id",
@@ -412,14 +417,14 @@ def proxmox_token_info(instance_id: str = "") -> dict:
     """
     inst = _instance_by_id(instance_id)
     inst_id = str(inst.get("id", ""))
-    if not instance_id and os.environ.get("PROXMOX_TOKEN"):
+    if _is_default_instance(instance_id) and os.environ.get("PROXMOX_TOKEN"):
         return {"set": True, "source": "env"}
     try:
         with open(SECRETS_PATH) as f:
             secrets = json.load(f)
         if (secrets.get("proxmox_tokens", {}) or {}).get(inst_id):
             return {"set": True, "source": "secrets"}
-        if not instance_id and (secrets.get("proxmox", {}) or {}).get("token"):
+        if _is_default_instance(instance_id) and (secrets.get("proxmox", {}) or {}).get("token"):
             return {"set": True, "source": "secrets-legacy"}
     except Exception:
         pass
@@ -497,6 +502,8 @@ def admin_config() -> Dict[str, Any]:
         inst = {k: p[k] for k in _FULL_INSTANCE_FIELDS if k in p}
         inst["token"] = proxmox_token_info(str(p.get("id", "")))
         insts.append(inst)
+    scan = cfg.get("scan") or {}
+    sources = scan.get("sources")
     dockge_raw = cfg.get("dockge", {}) or {}
     return {
         "title": cfg.get("title", "Pi Hub"),
@@ -508,7 +515,12 @@ def admin_config() -> Dict[str, Any]:
             "enabled": bool(dockge_raw.get("enabled", bool(dockge_raw.get("base_url") or dockge_raw.get("endpoints")))),
         },
         "proxmox_instances": insts,
-        "scan": {"auto_add": bool((cfg.get("scan") or {}).get("auto_add", False))},
+        # The Settings form sends the source list back on save, so it has to
+        # receive it here or every save would empty it.
+        "scan": {"auto_add": bool(scan.get("auto_add", False)),
+                 "sources": [{k: s[k] for k in ("type", "host_id", "name") if k in s}
+                             for s in (sources if isinstance(sources, list) else [])
+                             if isinstance(s, dict)]},
     }
 
 

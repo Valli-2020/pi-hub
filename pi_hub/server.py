@@ -19,6 +19,7 @@ import re as _re
 import sys as _sys
 import threading
 import time
+import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import parse_qs, urlparse
@@ -222,6 +223,22 @@ class Handler(BaseHTTPRequestHandler):
     # only applies a timeout when the handler class defines one.
     timeout = 30
 
+    def _target(self) -> tuple[str, dict]:
+        """Return ``(path, query)``.  Repeated slashes are collapsed HERE, so
+        the guard and the handlers (which drop empty segments) always judge
+        the same path."""
+        parsed = urlparse(self.path)
+        return _re.sub(r"/{2,}", "/", parsed.path).rstrip("/"), parse_qs(parsed.query)
+
+    def _run(self, handler, *args: Any, **kw: Any) -> None:
+        """Call a route handler and send its result; a crash becomes a 500."""
+        try:
+            data, code = handler(*args, **kw)
+        except Exception:
+            traceback.print_exc()
+            data, code = {"error": "Internal error — see server log"}, 500
+        self._json(data, code)
+
     # ── Auth guard (v6) ──────────────────────────────────────────────────
 
     def _auth_token(self) -> str:
@@ -347,11 +364,11 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             self.close_connection = True
             return False
-        if cl <= 0:
-            return True
-        if cl > 65536 or "Transfer-Encoding" in self.headers:
+        if cl < 0 or cl > 65536 or "Transfer-Encoding" in self.headers:
             self.close_connection = True
             return False
+        if cl == 0:
+            return True
         try:
             self.rfile.read(cl)
         except OSError:
@@ -362,9 +379,8 @@ class Handler(BaseHTTPRequestHandler):
     # ── GET ───────────────────────────────────────────────────────────────
 
     def do_GET(self) -> None:
-        parsed = urlparse(self.path)
-        path = parsed.path.rstrip("/") or "/"
-        params = parse_qs(parsed.query)
+        path, params = self._target()
+        path = path or "/"
 
         # B2: a GET with a body must not desync keep-alive — drain first.
         self._drain_body()
@@ -415,8 +431,7 @@ class Handler(BaseHTTPRequestHandler):
             if err:
                 self._json(*err)
                 return
-            data, code = routes.handle_get(path, params, session=session)
-            self._json(data, code)
+            self._run(routes.handle_get, path, params, session=session)
             return
 
         self._json({"error": "Not found"}, 404)
@@ -448,9 +463,7 @@ class Handler(BaseHTTPRequestHandler):
     # ── POST ──────────────────────────────────────────────────────────────
 
     def do_POST(self) -> None:
-        parsed = urlparse(self.path)
-        path = parsed.path.rstrip("/")
-        params = parse_qs(parsed.query)
+        path, params = self._target()
 
         body = self._read_body()
         if body is _BODY_REJECTED:
@@ -461,11 +474,8 @@ class Handler(BaseHTTPRequestHandler):
             if err:
                 self._json(*err)
                 return
-            data, code = routes.handle_post(path, params, body,
-                                            session=session,
-                                            token=self._auth_token(),
-                                            ip=self.client_address[0])
-            self._json(data, code)
+            self._run(routes.handle_post, path, params, body, session=session,
+                      token=self._auth_token(), ip=self.client_address[0])
             return
 
         self._json({"error": "Not found"}, 404)
@@ -473,9 +483,7 @@ class Handler(BaseHTTPRequestHandler):
     # ── PUT (plugin routes only, API v2) ──────────────────────────────────
 
     def do_PUT(self) -> None:
-        parsed = urlparse(self.path)
-        path = parsed.path.rstrip("/")
-        params = parse_qs(parsed.query)
+        path, params = self._target()
 
         body = self._read_body()
         if body is _BODY_REJECTED:
@@ -486,9 +494,8 @@ class Handler(BaseHTTPRequestHandler):
             if err:
                 self._json(*err)
                 return
-            data, code = routes.handle_put(path, params, body, session=session,
-                                           ip=self.client_address[0])
-            self._json(data, code)
+            self._run(routes.handle_put, path, params, body, session=session,
+                      ip=self.client_address[0])
             return
 
         self._json({"error": "Not found"}, 404)
@@ -496,9 +503,7 @@ class Handler(BaseHTTPRequestHandler):
     # ── DELETE (v6 — auth user management) ────────────────────────────────
 
     def do_DELETE(self) -> None:
-        parsed = urlparse(self.path)
-        path = parsed.path.rstrip("/")
-        params = parse_qs(parsed.query)
+        path, params = self._target()
 
         # Drain any request body so keep-alive doesn't desync (HTTP/1.1).
         # B2: an unparsable Content-Length previously fell back to 0 and
@@ -514,10 +519,8 @@ class Handler(BaseHTTPRequestHandler):
             if err:
                 self._json(*err)
                 return
-            data, code = routes.handle_delete(path, params,
-                                              session=session,
-                                              ip=self.client_address[0])
-            self._json(data, code)
+            self._run(routes.handle_delete, path, params, session=session,
+                      ip=self.client_address[0])
             return
 
         self._json({"error": "Not found"}, 404)
